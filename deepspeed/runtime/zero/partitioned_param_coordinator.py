@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 import collections
 from collections import UserDict
+import os
 from typing import Deque, Set
 
 from deepspeed import comm as dist
@@ -23,6 +24,15 @@ from deepspeed.runtime.compiler import is_compiling
 import logging
 
 ENABLE_PROFILER = False
+
+
+def _geminifs_nvme_prefetch_disabled() -> bool:
+    return os.environ.get("DS_GEMINIFS_DISABLE_NVME_PREFETCH", "1") != "0"
+
+
+def _uses_geminifs_swapper(param: Parameter) -> bool:
+    swapper = getattr(param, "nvme_swapper", None)
+    return bool(swapper is not None and getattr(swapper, "use_geminifs", False))
 
 
 def debug_rank0(message: str) -> None:
@@ -575,6 +585,11 @@ class PartitionedParameterCoordinator:
         after the ones that are already being prefetched into full parameters
         """
         if not self.is_complete_trace():
+            return
+
+        if _geminifs_nvme_prefetch_disabled() and any(
+                _uses_geminifs_swapper(param_in_trace.param) for param_in_trace in self.__param_queue):
+            logger.debug("Skipping async NVMe parameter prefetch for GeminiFS swapper")
             return
 
         numel_in_flight = sum(param.ds_numel for param in self.__inflight_param_registry)

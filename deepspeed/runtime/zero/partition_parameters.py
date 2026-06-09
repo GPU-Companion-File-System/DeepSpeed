@@ -55,6 +55,24 @@ def get_allgather_dtype(param, param_ds_tensor):
     return get_comm_dtype(param) if autocast else param_ds_tensor.dtype
 
 
+def _uses_geminifs_swapper(param: Parameter) -> bool:
+    swapper = getattr(param, "nvme_swapper", None)
+    return bool(swapper is not None and getattr(swapper, "use_geminifs", False))
+
+
+def _materialize_no_gather_param(param: Parameter) -> Tensor:
+    tensor = param.ds_tensor.data.to(device=get_accelerator().current_device_name(), non_blocking=True)
+    # GeminiFS swap buffers live on CUDA. On single-rank ZeRO-3, Tensor.to(cuda)
+    # can return an alias to the swap buffer. Clone before that buffer is released
+    # and reused by the swapper, then wait for the async clone to finish because
+    # the swap buffer manager is not integrated with CUDA caching-allocator
+    # stream recording.
+    if _uses_geminifs_swapper(param):
+        tensor = tensor.clone()
+        get_accelerator().synchronize()
+    return tensor.view(param.ds_shape)
+
+
 class NoGatherHandle:
 
     def __init__(self, param: Parameter) -> None:
@@ -64,9 +82,10 @@ class NoGatherHandle:
         if hasattr(param.ds_tensor, "ds_quant_scale"):
             param.data = Init.quantizer_module.dequantize(param.ds_tensor.data, param.ds_tensor.ds_quant_scale).to(
                 device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
+            if _uses_geminifs_swapper(param):
+                get_accelerator().synchronize()
         else:
-            param.data = param.ds_tensor.data.to(device=get_accelerator().current_device_name(),
-                                                 non_blocking=True).view(param.ds_shape)
+            param.data = _materialize_no_gather_param(param)
         self.__param = param
 
     def wait(self, **kwargs) -> None:
@@ -87,9 +106,10 @@ class NoGatherCoalescedHandle:
             if hasattr(param.ds_tensor, "ds_quant_scale"):
                 param.data = Init.quantizer_module.dequantize(param.ds_tensor.data, param.ds_tensor.ds_quant_scale).to(
                     device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
+                if _uses_geminifs_swapper(param):
+                    get_accelerator().synchronize()
             else:
-                param.data = param.ds_tensor.data.to(device=get_accelerator().current_device_name(),
-                                                     non_blocking=True).view(param.ds_shape)
+                param.data = _materialize_no_gather_param(param)
 
     @instrument_w_nvtx
     def wait(self, **kwargs) -> None:

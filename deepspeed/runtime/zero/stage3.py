@@ -185,7 +185,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     ):
         see_memory_usage("Stage 3 initialize beginning", force=True)
 
-        print_rank_0(f"initialized {__class__.__name__} with args: {locals()}", force=False)
+        print_rank_0(f"initialized {__class__.__name__} with args: {locals()}", debug=False, force=False)
 
         if dist.get_rank() == 0:
             logger.info(f"Reduce bucket size {reduce_bucket_size}")
@@ -715,7 +715,8 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             '''if the parameter was initialized in nvme then bring it to the destination buffer directly'''
             if src.status == PartitionedParamStatus.NOT_AVAILABLE:
                 print_rank_0(
-                    f"Swapping in {param.ds_id} with partition size {param.partition_numel()} permanently to CPU")
+                    f"Swapping in {param.ds_id} with partition size {param.partition_numel()} permanently to CPU",
+                    debug=False)
                 param.nvme_swapper.swap_into_buffer(param, dest)
                 src.data = dest.data
                 src.status = PartitionedParamStatus.AVAILABLE
@@ -765,7 +766,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             group_info['params_count'] = params_count
             fp16_params_counts.append(params_count)
             fp16_summary.append(f"Group {i}: {group_info}")
-        print_rank_0(f"fp16_param_groups (len={len(fp16_param_groups)}): {fp16_summary}", force=True)
+        print_rank_0(f"fp16_param_groups (len={len(fp16_param_groups)}): {fp16_summary}", debug=False, force=False)
         
         param_groups: List[List[Parameter]] = tuple(
             self._create_fp16_sub_groups(param_group["params"]) for param_group in fp16_param_groups)
@@ -784,7 +785,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             original_count = fp16_params_counts[i] if i < len(fp16_params_counts) else 0
             transformation_info = f"Group {i}: {original_count} params -> {len(sub_groups)} sub_groups ({total_params_after} total params)"
             param_summary.append(f"{transformation_info} [{', '.join(sub_group_info)}]")
-        print_rank_0(f"param_groups (len={len(param_groups)}): {param_summary}", force=True)
+        print_rank_0(f"param_groups (len={len(param_groups)}): {param_summary}", debug=False, force=False)
 
         # bookkeeping related to param groups
         for param_group_idx, param_group in enumerate(param_groups):
@@ -855,7 +856,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         # if necessary, create a pinned memory buffer to be used for swapping out
         # params to NVME after optimizer step
         for flattened_partition_group in self.fp16_partitioned_groups_flat:
-            logger.error(f"flattened_partition_group is {flattened_partition_group}")
+            logger.debug(f"flattened_partition_group is {flattened_partition_group}")
         should_create_fp16_flat_reuse_buffer = any(flattened_partition_group is None
                                                    for flattened_partition_group in self.fp16_partitioned_groups_flat)
         if should_create_fp16_flat_reuse_buffer:
@@ -881,12 +882,12 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             dest = flat_buffer.narrow(0, offset, partitioned_param.ds_numel)
             if partitioned_param.status == PartitionedParamStatus.NOT_AVAILABLE:
                 print_rank_0(
-                    f"Swapping in {param.ds_id} with elements {param.ds_numel} and partition {param.partition_numel()}"
-                )
+                    f"Swapping in {param.ds_id} with elements {param.ds_numel} and partition {param.partition_numel()}",
+                    debug=False)
                 param.nvme_swapper.swap_in([param], async_op=False)
                 dest.data.copy_(partitioned_param.data)
                 param.nvme_swapper.remove_partition_and_release_buffers([param])
-                print_rank_0(f"Swapping in {param.ds_id} done")
+                print_rank_0(f"Swapping in {param.ds_id} done", debug=False)
             else:
                 dest.data.copy_(partitioned_param.data)
             offset += partitioned_param.ds_numel
@@ -1257,13 +1258,13 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self.independent_gradient_partition_epilogue()
 
     def create_reduce_and_remove_grad_hooks(self):
-        print_rank_0('[Begin] Create gradient reduction hooks')
+        print_rank_0('[Begin] Create gradient reduction hooks', debug=False)
         self.leaf_parameters = defaultdict(list)
         for i, param_group in enumerate(self.fp16_groups):
             for param in param_group:
                 if param.requires_grad:
                     #print_rank_0(f" Before all gather {param.device}, {param.shape}")
-                    print_rank_0(f"Before all gather {param.device}, {param.shape}", force=False)
+                    print_rank_0(f"Before all gather {param.device}, {param.shape}", debug=False, force=False)
 
                     # The hook must be created in un-partitioned parameter
                     param.all_gather()
@@ -1302,7 +1303,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
             assert required_torch_version(min_version=1.8), "Leaf module requires PyTorch >= 1.8"
             self._leaf_module_hooks.append(leaf_module.register_full_backward_hook(make_hook(leaf_parameters)))
 
-        print_rank_0('[End] Create gradient reduction hooks')
+        print_rank_0('[End] Create gradient reduction hooks', debug=False)
 
     def get_param_id(self, param):
         return OptimizerSwapper.parameter_id(param)
@@ -1939,13 +1940,13 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
     def _pre_step(self):
         self.micro_step_id = 0
 
-        print_rank_0("Inside Step function")
+        print_rank_0("Inside Step function", debug=False)
         see_memory_usage("In step before checking overflow", force=False)
 
-        print_rank_0("Finished Tracing at Beginning of Step")
+        print_rank_0("Finished Tracing at Beginning of Step", debug=False)
         self._get_param_coordinator().hierarchy = 0
 
-        print_rank_0("Finished Tracing at Beginning of Step")
+        print_rank_0("Finished Tracing at Beginning of Step", debug=False)
 
     @instrument_w_nvtx
     def _get_norm_groups(self):
@@ -2142,7 +2143,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
         self.timers.log(timer_names)
 
         see_memory_usage('After zero_optimizer step', force=False)
-        print_rank_0("------------------Finishing Step-----------------------")
+        print_rank_0("------------------Finishing Step-----------------------", debug=False)
 
     @instrument_w_nvtx
     def _reassign_or_swap_out_partitioned_parameters(self, sub_group_id):

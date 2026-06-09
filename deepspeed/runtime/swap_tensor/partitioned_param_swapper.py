@@ -8,6 +8,7 @@ Functionality of swapping tensors to/from (NVMe) storage devices.
 
 import os
 import shutil
+import time
 from enum import Enum
 import torch
 from deepspeed import comm as dist
@@ -20,6 +21,126 @@ from .utils import swap_in_tensors, swap_out_tensors, MIN_AIO_BYTES, AIO_ALIGNED
 
 from deepspeed.utils.logging import logger
 
+DEFAULT_GEMINIFS_CONFIG_PATH = "/home/ckr/LoRA-DeepSpeed/Geminifs/sys_config.ini"
+
+
+def get_geminifs_config_path():
+    return os.environ.get("GEMINIFS_CONFIG_PATH", DEFAULT_GEMINIFS_CONFIG_PATH)
+
+
+def geminifs_enabled():
+    return os.environ.get("DS_USE_GEMINIFS", "0") == "1"
+
+
+def geminifs_numeric_debug_enabled():
+    return os.environ.get("DS_GEMINIFS_NUMERIC_DEBUG", "0") == "1"
+
+
+def geminifs_visibility_fence_enabled():
+    return os.environ.get("DS_GEMINIFS_VISIBILITY_FENCE", "1") != "0"
+
+
+def geminifs_visibility_fence_mode():
+    return os.environ.get("DS_GEMINIFS_VISIBILITY_FENCE_MODE", "full").lower()
+
+
+def geminifs_visibility_sample_stride():
+    return max(1, int(os.environ.get("DS_GEMINIFS_VISIBILITY_SAMPLE_STRIDE", str(1024 * 1024))))
+
+
+def geminifs_device_sync_after_io_enabled():
+    return os.environ.get("DS_GEMINIFS_DEVICE_SYNC_AFTER_IO", "1") != "0"
+
+
+def geminifs_sync_before_write_submit_enabled():
+    return os.environ.get("DS_GEMINIFS_SYNC_BEFORE_WRITE_SUBMIT", "1") != "0"
+
+
+def geminifs_perf_debug_enabled():
+    return os.environ.get("DS_GEMINIFS_PERF_DEBUG", "0") == "1"
+
+
+def geminifs_perf_log_every():
+    return max(1, int(os.environ.get("DS_GEMINIFS_PERF_LOG_EVERY", "50")))
+
+
+_geminifs_perf_stats = {}
+
+
+def record_geminifs_perf(name, elapsed, numel=0):
+    if not geminifs_perf_debug_enabled():
+        return
+    count, total, total_numel = _geminifs_perf_stats.get(name, (0, 0.0, 0))
+    count += 1
+    total += elapsed
+    total_numel += int(numel)
+    _geminifs_perf_stats[name] = (count, total, total_numel)
+    if count % geminifs_perf_log_every() == 0:
+        logger.info(
+            f"GeminiFS perf {name}: count={count}, total={total:.3f}s, "
+            f"avg={total / count:.6f}s, total_numel={total_numel}"
+        )
+
+
+def fence_geminifs_tensor_visibility(tensors, tag="visibility_fence"):
+    if not geminifs_visibility_fence_enabled():
+        return
+    mode = geminifs_visibility_fence_mode()
+    with torch.no_grad():
+        for tensor in tensors:
+            if tensor is None or tensor.numel() == 0:
+                continue
+            start = time.perf_counter()
+            # GeminiFS launches device-side NVMe kernels outside the usual PyTorch
+            # allocator/stream ownership. Mirror the synchronization effect of
+            # numeric debug checks without emitting per-tensor logs.
+            detached = tensor.detach()
+            if mode == "sync":
+                pass
+            elif mode == "sample":
+                stride = geminifs_visibility_sample_stride()
+                sample = detached.reshape(-1)[::stride]
+                if sample.is_floating_point():
+                    torch.isfinite(sample).sum().item()
+                else:
+                    sample.sum().item()
+            elif mode == "full":
+                if detached.is_floating_point():
+                    torch.isfinite(detached).sum().item()
+                else:
+                    detached.sum().item()
+            else:
+                raise ValueError(
+                    "DS_GEMINIFS_VISIBILITY_FENCE_MODE must be one of: full, sample, sync"
+                )
+            if tensor.is_cuda:
+                torch.cuda.synchronize(tensor.device)
+            record_geminifs_perf(tag, time.perf_counter() - start, tensor.numel())
+
+
+def log_geminifs_tensor_stats(tag, param, tensor):
+    if not geminifs_numeric_debug_enabled() or not tensor.is_floating_point():
+        return
+    with torch.no_grad():
+        sample = tensor.detach()
+        finite = torch.isfinite(sample)
+        finite_count = finite.sum().item()
+        nan_count = torch.isnan(sample).sum().item()
+        if finite_count:
+            finite_vals = sample[finite]
+            min_val = finite_vals.min().item()
+            max_val = finite_vals.max().item()
+        else:
+            min_val = float("nan")
+            max_val = float("nan")
+        if finite_count != sample.numel() or abs(max_val) > 100 or abs(min_val) > 100:
+            logger.warning(
+                f"GeminiFS numeric debug {tag}: param={getattr(param, 'ds_id', None)} "
+                f"shape={tuple(sample.shape)} dtype={sample.dtype} device={sample.device} "
+                f"finite={finite_count}/{sample.numel()} nan={nan_count} min={min_val:.4g} max={max_val:.4g}"
+            )
+
+
 def print_rank_0(message, debug=False, force=False):
     if dist.get_rank() == 0 and (debug or force):
         print(message)
@@ -30,11 +151,27 @@ def print_geminifs(message, debug=False, force=False):
     if debug or force:
         print(message)
 
+
+def synchronize_geminifs_device(tensors):
+    """GeminiFS I/O is not fully covered by PyTorch stream tracking."""
+    if not geminifs_device_sync_after_io_enabled():
+        return
+    for tensor in tensors:
+        if tensor is not None and tensor.is_cuda:
+            start = time.perf_counter()
+            torch.cuda.synchronize(tensor.device)
+            record_geminifs_perf("device_synchronize", time.perf_counter() - start)
+            return
+
 def geminifs_swap_in_tensors(swapper, tensor_buffers, swap_paths):
+    start = time.perf_counter()
+    total_numel = sum(buffer.numel() for buffer in tensor_buffers)
     stream = swapper.geminifs_streams.get("read", None)
     if stream is None:
         stream = torch.cuda.Stream()
         swapper.geminifs_streams["read"] = stream
+    if tensor_buffers:
+        stream.wait_stream(torch.cuda.current_stream(tensor_buffers[0].device))
     for i, (buffer, path) in enumerate(zip(tensor_buffers, swap_paths)):
         print_geminifs(f"GeminiFS: swap in tensors[{i}], buffer size: {buffer.size()}, path: {path}")
         files_list = swapper.geminifs_first_id_to_fds[path]
@@ -52,14 +189,21 @@ def geminifs_swap_in_tensors(swapper, tensor_buffers, swap_paths):
                 assert swapper.aio_read_handle.read(cur_buffer, file_id, False, 0, stream.cuda_stream), \
                     "GeminiFS: read failed for path {path}"
                 offset += cur_buffer.numel()
+    record_geminifs_perf("swap_in_submit", time.perf_counter() - start, total_numel)
 
 
 def geminifs_swap_out_tensors(swapper, tensor_buffers, swap_paths):
+    start = time.perf_counter()
+    total_numel = sum(buffer.numel() for buffer in tensor_buffers)
     stream = swapper.geminifs_streams.get("write", None)
     if stream is None:
         stream = torch.cuda.Stream()
         swapper.geminifs_streams["write"] = stream
-    print("GeminiFS: Starting swap out tensors, number of tensors:", len(tensor_buffers))
+    if tensor_buffers and geminifs_sync_before_write_submit_enabled():
+        torch.cuda.synchronize(tensor_buffers[0].device)
+    if tensor_buffers:
+        stream.wait_stream(torch.cuda.current_stream(tensor_buffers[0].device))
+    logger.debug(f"GeminiFS: Starting swap out tensors, number of tensors: {len(tensor_buffers)}")
     for i, (buffer, path) in enumerate(zip(tensor_buffers, swap_paths)):
         print_geminifs(f"GeminiFS: swap out tensors[{i}], buffer size: {buffer.size()}, path: {path}")
         files_list = swapper.geminifs_first_id_to_fds[path]
@@ -76,6 +220,7 @@ def geminifs_swap_out_tensors(swapper, tensor_buffers, swap_paths):
                 assert swapper.aio_write_handle.write(cur_buffer, file_id, False, 0, stream.cuda_stream), \
                     "GeminiFS: write failed for path {path}"
                 offset += cur_buffer.numel()
+    record_geminifs_perf("swap_out_submit", time.perf_counter() - start, total_numel)
 
 def geminifs_allocate_swap_files(swapper, tensor_size, device_id):
     gpu_file_ids = []
@@ -85,9 +230,9 @@ def geminifs_allocate_swap_files(swapper, tensor_size, device_id):
         ok, gpu_file_id = swapper.aio_read_handle.get_geminifs_gpu_file(device_id)
         assert ok, "GeminiFS: Failed to get GeminiFS GPU file"
         gpu_file_ids.append(gpu_file_id)
-    logger.info(f"GeminiFS: allocated {nr_files} files for tensor size {tensor_size} on device {device_id}")
+    logger.debug(f"GeminiFS: allocated {nr_files} files for tensor size {tensor_size} on device {device_id}")
     for gpu_file_id in gpu_file_ids:
-        logger.info(f"GeminiFS: allocated gpu file id {gpu_file_id}")
+        logger.debug(f"GeminiFS: allocated gpu file id {gpu_file_id}")
     return gpu_file_ids
 
 class PartitionedParamStatus(Enum):
@@ -161,11 +306,10 @@ class AsyncPartitionedParameterSwapper(object):
 
         self.use_gds = self.aio_config[AIO_USE_GDS]
 
-        # for debug
-        logger.error(f"Debug set: set use_geminifs to True")
-        self.use_geminifs = True
+        self.use_geminifs = geminifs_enabled()
+        if self.use_geminifs:
+            logger.info("Using GeminiFS swap path for ZeRO-3 parameter offload")
         self.buffer_manager = None
-        # self.use_geminifs = False
 
 
         if self.use_geminifs:
@@ -196,8 +340,11 @@ class AsyncPartitionedParameterSwapper(object):
         self.reserved_buffer_ids = []
 
         if self.use_geminifs:
-            logger.info(f"GeminiFS: config_path: , block_size: {self.aio_config[AIO_BLOCK_SIZE]}, nr_files: ")
-            self.aio_read_handle = self.aio_handle(config_path="/home/yjq/LoRA-DeepSpeed/Geminifs/sys_config.ini",
+            geminifs_config_path = get_geminifs_config_path()
+            logger.info(
+                f"GeminiFS: config_path: {geminifs_config_path}, block_size: {self.aio_config[AIO_BLOCK_SIZE]}, nr_files: 1024"
+            )
+            self.aio_read_handle = self.aio_handle(config_path=geminifs_config_path,
                                                    file_size = 64 * 1024 * 1024,
                                                     block_size=self.aio_config[AIO_BLOCK_SIZE],
                                                     nr_files=1024)
@@ -225,7 +372,7 @@ class AsyncPartitionedParameterSwapper(object):
 
         if self.use_gds or self.use_geminifs:
             self.aio_read_handle.pin_device_tensor(self.buffers)
-            self.buffer_manager = SwapSliceBufferManager(self.buffers, aligned_size=self.aio_config[AIO_BLOCK_SIZE], verbose=True)
+            self.buffer_manager = SwapSliceBufferManager(self.buffers, aligned_size=self.aio_config[AIO_BLOCK_SIZE], verbose=False)
             logger.info("initialized SwapSliceBufferManager for GeminiFS swapper")
         else:
             self.buffers = get_accelerator().pin_memory(self.buffers, align_bytes=0)
@@ -342,6 +489,7 @@ class AsyncPartitionedParameterSwapper(object):
             return
         if self.use_geminifs:
             self.geminifs_streams["write"].synchronize()
+            synchronize_geminifs_device(self._get_swap_buffers(self.swap_out_params))
         else:
             assert self.pending_writes == self.aio_write_handle.wait()
 
@@ -356,16 +504,23 @@ class AsyncPartitionedParameterSwapper(object):
 
         if self.use_geminifs:
             self.geminifs_streams["read"].synchronize()
+            synchronize_geminifs_device(self.inflight_swap_in_buffers)
         else:
             assert self.pending_reads == self.aio_read_handle.wait()
 
         self.pending_reads = 0
+
+        compute_buffers = []
+        for param, swap_in_buffer in zip(self.inflight_params, self.inflight_swap_in_buffers):
+            compute_buffers.append(swap_in_buffer.narrow(0, 0, self.param_id_to_numel[param.ds_id]))
+        fence_geminifs_tensor_visibility(compute_buffers, tag="swap_in_visibility_fence")
 
         for param, swap_in_buffer in zip(self.inflight_params, self.inflight_swap_in_buffers):
             param_id = param.ds_id
             compute_buffer = swap_in_buffer.narrow(0, 0, self.param_id_to_numel[param_id])
             param.ds_tensor.data = compute_buffer.data
             param.ds_tensor.status = PartitionedParamStatus.AVAILABLE
+            log_geminifs_tensor_stats("after_swap_in", param, compute_buffer)
 
         self.available_params.update([param.ds_id for param in self.inflight_params])
         self.available_numel += self.inflight_numel
@@ -407,12 +562,17 @@ class AsyncPartitionedParameterSwapper(object):
 
         if self.use_geminifs:
             swap_out_paths = self._get_geminifs_swap_paths(params)
-            logger.info(f"GeminiFS: swap out paths {swap_out_paths}")
+            logger.debug(f"GeminiFS: swap out paths {swap_out_paths}")
         else:
             swap_out_paths = self._get_swap_paths(params)
 
         swap_out_params = self._get_swap_buffers(params)
         self._track_numel(params)
+        compute_tensors = [tensor.narrow(0, 0, self.param_id_to_numel[param.ds_id]) for param, tensor in zip(params, swap_out_params)]
+        if self.use_geminifs:
+            fence_geminifs_tensor_visibility(compute_tensors, tag="swap_out_visibility_fence")
+        for param, tensor in zip(params, swap_out_params):
+            log_geminifs_tensor_stats("before_swap_out", param, tensor.narrow(0, 0, self.param_id_to_numel[param.ds_id]))
 
         if self.use_geminifs:
             geminifs_swap_out_tensors(self, swap_out_params, swap_out_paths)
@@ -635,9 +795,16 @@ class AsyncPartitionedParameterSwapper(object):
         self.partitioned_swap_pool.reset()
         for i, fp32_tensor in enumerate(src_fp32_params):
             logger.debug(f"Debug: insert tensor {i} into partitioned swap pool, tensor is located in {fp32_tensor.device}")
+            if self.use_geminifs:
+                fence_geminifs_tensor_visibility([fp32_tensor], tag="partitioned_src_fp32_fence")
+            log_geminifs_tensor_stats("before_partitioned_swap_out_src_fp32", dst_fp16_params[i], fp32_tensor)
             swap_tensor, _ = self.partitioned_swap_pool.insert_tensor(fp32_tensor, fp16_swap_paths[i],
                                                                       self._io_aligned_numel(fp32_tensor.numel()))
             assert swap_tensor is not None
+            if self.use_geminifs:
+                fence_geminifs_tensor_visibility([swap_tensor.narrow(0, 0, fp32_tensor.numel())],
+                                                 tag="partitioned_bf16_fence")
+            log_geminifs_tensor_stats("before_partitioned_swap_out_bf16", dst_fp16_params[i], swap_tensor.narrow(0, 0, fp32_tensor.numel()))
             dst_fp16_params[i].ds_tensor.status = PartitionedParamStatus.AVAILABLE
 
         if self.use_geminifs:
@@ -650,10 +817,14 @@ class AsyncPartitionedParameterSwapper(object):
                 swap_paths += buffer.get_swap_paths()
             assert all([p is not None for p in swap_paths])
 
+            fence_geminifs_tensor_visibility(swap_tensors, tag="partitioned_swap_tensors_fence")
             geminifs_swap_out_tensors(self, swap_tensors, swap_paths)
 
             if not async_op:
-                self.synchronize_writes()
+                write_stream = self.geminifs_streams.get("write", None)
+                if write_stream is not None:
+                    write_stream.synchronize()
+                synchronize_geminifs_device(swap_tensors)
 
         else:
             self.partitioned_swap_pool.swap_out(self.aio_write_handle)
@@ -662,4 +833,3 @@ class AsyncPartitionedParameterSwapper(object):
             param.ds_tensor.status = PartitionedParamStatus.NOT_AVAILABLE
 
         logger.debug(f"After swap_out_partitioned_params, current wrapper buffer size is {len(self.available_buffer_ids)}")
-
