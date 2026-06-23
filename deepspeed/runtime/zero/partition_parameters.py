@@ -60,6 +60,61 @@ def _uses_geminifs_swapper(param: Parameter) -> bool:
     return bool(swapper is not None and getattr(swapper, "use_geminifs", False))
 
 
+def _geminifs_zero3_block_debug_enabled() -> bool:
+    return os.environ.get("DS_GEMINIFS_BLOCK_DEBUG", "0") == "1"
+
+
+def _geminifs_zero3_debug_param_ids():
+    raw = os.environ.get("DS_GEMINIFS_DEBUG_PARAM_IDS", "").strip()
+    if not raw:
+        return None
+    return {int(part) for part in raw.split(",") if part.strip()}
+
+
+def _log_geminifs_zero3_tensor_stats(tag: str, param: Parameter, tensor: Tensor) -> None:
+    if not _geminifs_zero3_block_debug_enabled() or not tensor.is_floating_point():
+        return
+    param_id = getattr(param, "ds_id", None)
+    debug_ids = _geminifs_zero3_debug_param_ids()
+    if debug_ids is not None and param_id not in debug_ids:
+        return
+
+    with torch.no_grad():
+        sample = tensor.detach().reshape(-1)
+        if sample.numel() == 0:
+            return
+        finite = torch.isfinite(sample)
+        finite_count = finite.sum().item()
+        nan_count = torch.isnan(sample).sum().item()
+        if finite_count:
+            finite_vals = sample[finite]
+            min_val = finite_vals.min().item()
+            max_val = finite_vals.max().item()
+        else:
+            min_val = float("nan")
+            max_val = float("nan")
+
+        bad = (~finite) | (sample.abs() > 100)
+        message = (
+            f"GeminiFS zero3 debug {tag}: param={param_id} name={debug_param2name_id(param)} "
+            f"shape={tuple(tensor.shape)} dtype={tensor.dtype} device={tensor.device} "
+            f"finite={finite_count}/{sample.numel()} nan={nan_count} min={min_val:.4g} max={max_val:.4g}"
+        )
+        if bad.any().item():
+            first_bad = bad.nonzero(as_tuple=False).flatten()[0].item()
+            elem_size = max(1, sample.element_size())
+            block_elems = max(1, int(os.environ.get("DS_GEMINIFS_DEBUG_BLOCK_SIZE", str(1024 * 1024))) // elem_size)
+            block_id = first_bad // block_elems
+            fd_count = max(1, int(os.environ.get("DS_GEMINIFS_DEBUG_FD_COUNT", "2")))
+            value = sample[first_bad].float().item()
+            message += (
+                f" first_bad_elem={first_bad} block={block_id} "
+                f"elem_in_block={first_bad % block_elems} fd_idx={block_id % fd_count} "
+                f"value={value:.8g}"
+            )
+        logger.warning(message)
+
+
 def _materialize_no_gather_param(param: Parameter) -> Tensor:
     tensor = param.ds_tensor.data.to(device=get_accelerator().current_device_name(), non_blocking=True)
     # GeminiFS swap buffers live on CUDA. On single-rank ZeRO-3, Tensor.to(cuda)
@@ -1751,6 +1806,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             end = start + partition_size
 
             one_dim_param = param.contiguous().view(-1)
+            _log_geminifs_zero3_tensor_stats("partition_source_param", param, one_dim_param)
 
             if start < param.ds_numel and end <= param.ds_numel:
                 src_tensor = one_dim_param.narrow(0, start, partition_size)
@@ -1759,6 +1815,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                     # make sure param.ds_tensor requires_grad always be false,
                     # otherwise, torch tracer will complain.
                     param.ds_tensor.copy_(src_tensor)
+                _log_geminifs_zero3_tensor_stats("partition_dst_ds_tensor", param, param.ds_tensor)
 
                 #partitioned_tensor = src_tensor.clone().detach().to(self.remote_device)
 
@@ -1774,6 +1831,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                         # otherwise, torch tracer will complain.
                         param.ds_tensor.narrow(0, 0,
                                                elems_to_copy).copy_(one_dim_param.narrow(0, start, elems_to_copy))
+                    _log_geminifs_zero3_tensor_stats("partition_dst_ds_tensor_tail", param, param.ds_tensor)
 
             #print(f"Remote device {self.remote_device}")
 

@@ -36,8 +36,29 @@ def geminifs_numeric_debug_enabled():
     return os.environ.get("DS_GEMINIFS_NUMERIC_DEBUG", "0") == "1"
 
 
+def geminifs_block_debug_enabled():
+    return os.environ.get("DS_GEMINIFS_BLOCK_DEBUG", "0") == "1"
+
+
+def geminifs_debug_param_ids():
+    raw = os.environ.get("DS_GEMINIFS_DEBUG_PARAM_IDS", "").strip()
+    if not raw:
+        return None
+    return {int(part) for part in raw.split(",") if part.strip()}
+
+
 def geminifs_visibility_fence_enabled():
-    return os.environ.get("DS_GEMINIFS_VISIBILITY_FENCE", "1") != "0"
+    return os.environ.get("DS_GEMINIFS_VISIBILITY_FENCE", "0") != "0"
+
+
+def geminifs_visibility_fence_enabled_for(tag):
+    if not geminifs_visibility_fence_enabled():
+        return False
+    if "swap_in" in tag:
+        return os.environ.get("DS_GEMINIFS_SWAP_IN_VISIBILITY_FENCE", "1") != "0"
+    if "swap_out" in tag or "partitioned" in tag:
+        return os.environ.get("DS_GEMINIFS_SWAP_OUT_VISIBILITY_FENCE", "1") != "0"
+    return True
 
 
 def geminifs_visibility_fence_mode():
@@ -49,15 +70,23 @@ def geminifs_visibility_sample_stride():
 
 
 def geminifs_device_sync_after_io_enabled():
-    return os.environ.get("DS_GEMINIFS_DEVICE_SYNC_AFTER_IO", "1") != "0"
+    return os.environ.get("DS_GEMINIFS_DEVICE_SYNC_AFTER_IO", "0") != "0"
 
 
 def geminifs_sync_before_write_submit_enabled():
-    return os.environ.get("DS_GEMINIFS_SYNC_BEFORE_WRITE_SUBMIT", "1") != "0"
+    return os.environ.get("DS_GEMINIFS_SYNC_BEFORE_WRITE_SUBMIT", "0") != "0"
 
 
 def geminifs_perf_debug_enabled():
     return os.environ.get("DS_GEMINIFS_PERF_DEBUG", "0") == "1"
+
+
+def geminifs_fresh_swap_in_buffer_enabled():
+    return os.environ.get("DS_GEMINIFS_FRESH_SWAP_IN_BUFFER", "0") == "1"
+
+
+def geminifs_pin_swap_slices_enabled():
+    return os.environ.get("DS_GEMINIFS_PIN_SWAP_SLICES", "0") == "1"
 
 
 def geminifs_perf_log_every():
@@ -83,7 +112,7 @@ def record_geminifs_perf(name, elapsed, numel=0):
 
 
 def fence_geminifs_tensor_visibility(tensors, tag="visibility_fence"):
-    if not geminifs_visibility_fence_enabled():
+    if not geminifs_visibility_fence_enabled_for(tag):
         return
     mode = geminifs_visibility_fence_mode()
     with torch.no_grad():
@@ -121,6 +150,10 @@ def fence_geminifs_tensor_visibility(tensors, tag="visibility_fence"):
 def log_geminifs_tensor_stats(tag, param, tensor):
     if not geminifs_numeric_debug_enabled() or not tensor.is_floating_point():
         return
+    param_id = getattr(param, 'ds_id', None)
+    debug_ids = geminifs_debug_param_ids()
+    if debug_ids is not None and param_id not in debug_ids:
+        return
     with torch.no_grad():
         sample = tensor.detach()
         finite = torch.isfinite(sample)
@@ -134,11 +167,27 @@ def log_geminifs_tensor_stats(tag, param, tensor):
             min_val = float("nan")
             max_val = float("nan")
         if finite_count != sample.numel() or abs(max_val) > 100 or abs(min_val) > 100:
-            logger.warning(
-                f"GeminiFS numeric debug {tag}: param={getattr(param, 'ds_id', None)} "
+            message = (
+                f"GeminiFS numeric debug {tag}: param={param_id} "
                 f"shape={tuple(sample.shape)} dtype={sample.dtype} device={sample.device} "
                 f"finite={finite_count}/{sample.numel()} nan={nan_count} min={min_val:.4g} max={max_val:.4g}"
             )
+            if geminifs_block_debug_enabled():
+                flat = sample.reshape(-1)
+                bad = (~finite.reshape(-1)) | (flat.abs() > 100)
+                if bad.any().item():
+                    first_bad = bad.nonzero(as_tuple=False).flatten()[0].item()
+                    elem_size = max(1, flat.element_size())
+                    block_elems = max(1, int(os.environ.get("DS_GEMINIFS_DEBUG_BLOCK_SIZE", str(1024 * 1024))) // elem_size)
+                    block_id = first_bad // block_elems
+                    fd_count = max(1, int(os.environ.get("DS_GEMINIFS_DEBUG_FD_COUNT", "2")))
+                    value = flat[first_bad].float().item()
+                    message += (
+                        f" first_bad_elem={first_bad} block={block_id} "
+                        f"elem_in_block={first_bad % block_elems} fd_idx={block_id % fd_count} "
+                        f"value={value:.8g}"
+                    )
+            logger.warning(message)
 
 
 def print_rank_0(message, debug=False, force=False):
@@ -221,6 +270,68 @@ def geminifs_swap_out_tensors(swapper, tensor_buffers, swap_paths):
                     "GeminiFS: write failed for path {path}"
                 offset += cur_buffer.numel()
     record_geminifs_perf("swap_out_submit", time.perf_counter() - start, total_numel)
+
+
+def verify_geminifs_swap_out_tensors(swapper, params, tensor_buffers, swap_paths):
+    if not geminifs_block_debug_enabled():
+        return
+    debug_ids = geminifs_debug_param_ids()
+    if debug_ids is None:
+        return
+    write_stream = swapper.geminifs_streams.get("write", None)
+    if write_stream is not None:
+        write_stream.synchronize()
+    stream = swapper.geminifs_streams.get("read_verify", None)
+    if stream is None:
+        stream = torch.cuda.Stream()
+        swapper.geminifs_streams["read_verify"] = stream
+    elem_per_file = swapper.aio_read_handle.get_file_size() // swapper.swap_element_size
+    block_elems = max(1, int(os.environ.get("DS_GEMINIFS_DEBUG_BLOCK_SIZE", str(1024 * 1024))) //
+                      max(1, swapper.swap_element_size))
+    fd_count = max(1, int(os.environ.get("DS_GEMINIFS_DEBUG_FD_COUNT", "2")))
+
+    for param, tensor, path in zip(params, tensor_buffers, swap_paths):
+        param_id = getattr(param, "ds_id", None)
+        if param_id not in debug_ids:
+            continue
+        compare_numel = swapper.param_id_to_numel.get(param_id, tensor.numel())
+        verify_buffer = torch.empty_like(tensor)
+        swapper.aio_read_handle.pin_device_tensor(verify_buffer)
+        try:
+            files_list = swapper.geminifs_first_id_to_fds[path]
+            offset = 0
+            for file_id in files_list:
+                cur_length = min(verify_buffer.numel() - offset, elem_per_file)
+                cur_buffer = verify_buffer.narrow(0, offset, cur_length)
+                assert swapper.aio_read_handle.read(cur_buffer, file_id, False, 0, stream.cuda_stream), \
+                    f"GeminiFS verify read failed for path {path}"
+                offset += cur_buffer.numel()
+                if offset >= verify_buffer.numel():
+                    break
+            stream.synchronize()
+            expected = tensor.narrow(0, 0, compare_numel).detach()
+            actual = verify_buffer.narrow(0, 0, compare_numel).detach()
+            expected_f = expected.float()
+            actual_f = actual.float()
+            diff = (actual_f - expected_f).abs()
+            bad = diff.ne(0) | ~torch.isfinite(actual_f)
+            if bad.any().item():
+                first_bad = bad.reshape(-1).nonzero(as_tuple=False).flatten()[0].item()
+                logger.warning(
+                    f"GeminiFS swap_out verify mismatch: param={param_id} path={path} files={files_list} "
+                    f"first_bad_elem={first_bad} block={first_bad // block_elems} "
+                    f"elem_in_block={first_bad % block_elems} fd_idx={(first_bad // block_elems) % fd_count} "
+                    f"actual={actual_f.reshape(-1)[first_bad].item():.8g} "
+                    f"expected={expected_f.reshape(-1)[first_bad].item():.8g} "
+                    f"max_diff={diff.max().item():.8g}"
+                )
+            else:
+                logger.warning(
+                    f"GeminiFS swap_out verify ok: param={param_id} path={path} files={files_list} "
+                    f"numel={compare_numel}"
+                )
+        finally:
+            swapper.aio_read_handle.unpin_device_tensor(verify_buffer)
 
 def geminifs_allocate_swap_files(swapper, tensor_size, device_id):
     gpu_file_ids = []
@@ -370,7 +481,10 @@ class AsyncPartitionedParameterSwapper(object):
                                    device=buffer_device,
                                    requires_grad=False)
 
-        if self.use_gds or self.use_geminifs:
+        if self.use_geminifs and geminifs_pin_swap_slices_enabled():
+            self.buffer_manager = SwapSliceBufferManager(self.buffers, aligned_size=self.aio_config[AIO_BLOCK_SIZE], verbose=False)
+            logger.info("initialized SwapSliceBufferManager for GeminiFS swapper with per-slice registration")
+        elif self.use_gds or self.use_geminifs:
             self.aio_read_handle.pin_device_tensor(self.buffers)
             self.buffer_manager = SwapSliceBufferManager(self.buffers, aligned_size=self.aio_config[AIO_BLOCK_SIZE], verbose=False)
             logger.info("initialized SwapSliceBufferManager for GeminiFS swapper")
@@ -414,6 +528,12 @@ class AsyncPartitionedParameterSwapper(object):
                 gpu_file_id = gpu_file_ids[0]
                 self.geminifs_first_id_to_fds[gpu_file_id] = gpu_file_ids
                 self.geminifs_id_to_fd[param_id] = (device_id, gpu_file_id)
+                debug_ids = geminifs_debug_param_ids()
+                if geminifs_block_debug_enabled() and debug_ids is not None and param_id in debug_ids:
+                    logger.warning(
+                        f"GeminiFS debug map param={param_id} device={device_id} "
+                        f"first_file={gpu_file_id} files={gpu_file_ids}"
+                    )
             paths.append(gpu_file_id)
         # logger.info(f"GeminiFS: swap id, path pair: ({param_id}, {gpu_file_id})")
         return paths
@@ -463,11 +583,22 @@ class AsyncPartitionedParameterSwapper(object):
             aligned_swap_numel = self._io_aligned_numel(self.param_id_to_numel[param_id])
             buffer_id = None
             swap_buffer = None
-            if self.use_geminifs and self.buffer_manager is not None:
+            if self.use_geminifs and geminifs_fresh_swap_in_buffer_enabled():
+                buffer_id = -param_id - 1
+                self.param_id_to_buffer_id[param_id] = buffer_id
+                swap_buffer = torch.empty(aligned_swap_numel,
+                                          device=get_accelerator().device_name(),
+                                          dtype=self.dtype,
+                                          requires_grad=False)
+                self.aio_read_handle.pin_device_tensor(swap_buffer)
+            elif self.use_geminifs and self.buffer_manager is not None:
                 buffer_id = self.buffer_manager.get_buffer_id(aligned_swap_numel)
                 assert buffer_id is not None, f"Not enough swap buffers to allocate for param {param_id} of numel = {self.param_id_to_numel[param_id]}"
                 self.param_id_to_buffer_id[param_id] = buffer_id
                 swap_buffer = self.buffer_manager.get(buffer_id)
+                if geminifs_pin_swap_slices_enabled():
+                    assert self.aio_read_handle.pin_device_tensor(swap_buffer), \
+                        f"GeminiFS: failed to register swap slice for param {param_id}"
             else:
                 buffer_id = self.available_buffer_ids.pop()
                 self.param_id_to_buffer_id[param_id] = buffer_id
@@ -541,7 +672,12 @@ class AsyncPartitionedParameterSwapper(object):
 
                 assert buffer_id is not None, "Missing buffer id for releasing"
 
-                if self.use_geminifs and self.buffer_manager is not None:
+                if self.use_geminifs and buffer_id < 0:
+                    self.aio_read_handle.unpin_device_tensor(self.param_id_to_swap_buffer[param_id])
+                elif self.use_geminifs and geminifs_pin_swap_slices_enabled():
+                    self.aio_read_handle.unpin_device_tensor(self.param_id_to_swap_buffer[param_id])
+                    self.buffer_manager.put(buffer_id)
+                elif self.use_geminifs and self.buffer_manager is not None:
                     self.buffer_manager.put(buffer_id)
                 else:
                     self.available_buffer_ids.append(buffer_id)
@@ -576,6 +712,7 @@ class AsyncPartitionedParameterSwapper(object):
 
         if self.use_geminifs:
             geminifs_swap_out_tensors(self, swap_out_params, swap_out_paths)
+            verify_geminifs_swap_out_tensors(self, params, swap_out_params, swap_out_paths)
         else:
             swap_out_tensors(self.aio_write_handle, swap_out_params, swap_out_paths)
 
@@ -692,6 +829,9 @@ class AsyncPartitionedParameterSwapper(object):
         self.param_id_to_numel[param_id] = numel
         self.param_id_to_buffer_id[param_id] = buffer_id
         swap_buffer = self.buffer_manager.get(buffer_id)
+        if geminifs_pin_swap_slices_enabled():
+            assert self.aio_read_handle.pin_device_tensor(swap_buffer), \
+                f"GeminiFS: failed to register fp16 swap slice for param {param_id}"
 
         self.param_id_to_swap_buffer[param_id] = swap_buffer
         compute_buffer = swap_buffer.narrow(0, 0, self.param_id_to_numel[param_id])
