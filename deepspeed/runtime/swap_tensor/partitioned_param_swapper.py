@@ -385,6 +385,7 @@ class AsyncPartitionedParameterSwapper(object):
         self.inflight_params = []
         self.inflight_swap_in_buffers = []
         self.inflight_numel = 0
+        self.inflight_param_events = {}
 
         #keep track of available params
         self.available_params = set()
@@ -401,6 +402,11 @@ class AsyncPartitionedParameterSwapper(object):
             print_object(obj=self, name='AsyncPartitionedParameterSwapper', exclude_list=exclude_list)
 
     def available_swap_in_buffers(self):
+        if self.use_geminifs and self.buffer_manager is not None:
+            free_elements = self.buffer_manager.get_total_free_bytes()
+            if free_elements > self.numel_alignment and self.aligned_elements_per_buffer > 0:
+                return max(1, free_elements // self.aligned_elements_per_buffer)
+            return 0
         return len(self.available_buffer_ids)
 
     def _configure_aio(self, ds_config):
@@ -628,6 +634,64 @@ class AsyncPartitionedParameterSwapper(object):
         self.remove_partition_and_release_buffers(self.swap_out_params)
         self.swap_out_params = []
 
+    def get_swap_in_event(self, param_id):
+        """Return the CUDA event for a specific inflight param, or None."""
+        return self.inflight_param_events.get(param_id, None)
+
+    def synchronize_param_reads(self, target_params):
+        """Wait for specific params' reads to complete, leaving others inflight."""
+        if not target_params:
+            return
+
+        target_ids = set(p.ds_id for p in target_params)
+
+        cur_stream = torch.cuda.current_stream()
+        for param in target_params:
+            event = self.inflight_param_events.get(param.ds_id)
+            if event is not None:
+                cur_stream.wait_event(event)
+
+        completed_params = []
+        completed_buffers = []
+        remaining_params = []
+        remaining_buffers = []
+        completed_numel = 0
+
+        for p, buf in zip(self.inflight_params, self.inflight_swap_in_buffers):
+            if p.ds_id in target_ids:
+                completed_params.append(p)
+                completed_buffers.append(buf)
+                completed_numel += self.param_id_to_numel.get(p.ds_id, 0)
+            else:
+                remaining_params.append(p)
+                remaining_buffers.append(buf)
+
+        if not completed_params:
+            return
+
+        compute_buffers = []
+        for param, swap_in_buffer in zip(completed_params, completed_buffers):
+            compute_buffers.append(swap_in_buffer.narrow(0, 0, self.param_id_to_numel[param.ds_id]))
+
+        synchronize_geminifs_device(completed_buffers)
+        fence_geminifs_tensor_visibility(compute_buffers, tag="swap_in_visibility_fence")
+
+        for param, swap_in_buffer in zip(completed_params, completed_buffers):
+            param_id = param.ds_id
+            compute_buffer = swap_in_buffer.narrow(0, 0, self.param_id_to_numel[param_id])
+            param.ds_tensor.data = compute_buffer.data
+            param.ds_tensor.status = PartitionedParamStatus.AVAILABLE
+            log_geminifs_tensor_stats("after_swap_in", param, compute_buffer)
+            self.inflight_param_events.pop(param_id, None)
+
+        self.available_params.update([p.ds_id for p in completed_params])
+        self.available_numel += completed_numel
+        self.pending_reads -= len(completed_params)
+
+        self.inflight_params = remaining_params
+        self.inflight_swap_in_buffers = remaining_buffers
+        self.inflight_numel -= completed_numel
+
     #waits for inflight nvme reads to complete
     def synchronize_reads(self):
         if self.pending_reads == 0:
@@ -659,6 +723,7 @@ class AsyncPartitionedParameterSwapper(object):
         self.inflight_params = []
         self.inflight_swap_in_buffers = []
         self.inflight_numel = 0
+        self.inflight_param_events.clear()
 
     #Removes the memory assignment and releases the buffers
     #Should only be executed after swapping out the tensors
@@ -733,6 +798,14 @@ class AsyncPartitionedParameterSwapper(object):
         self.inflight_params.extend(params)
         self.inflight_swap_in_buffers.extend(swap_in_buffers)
         self.inflight_numel += inflight_numel
+
+        if self.use_geminifs:
+            read_stream = self.geminifs_streams.get("read", None)
+            if read_stream is not None:
+                event = torch.cuda.Event()
+                event.record(read_stream)
+                for param in params:
+                    self.inflight_param_events[param.ds_id] = event
 
         for param in params:
             param.ds_tensor.status = PartitionedParamStatus.INFLIGHT

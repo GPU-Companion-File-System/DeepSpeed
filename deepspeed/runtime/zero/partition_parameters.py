@@ -124,7 +124,6 @@ def _materialize_no_gather_param(param: Parameter) -> Tensor:
     # stream recording.
     if _uses_geminifs_swapper(param):
         tensor = tensor.clone()
-        get_accelerator().synchronize()
     return tensor.view(param.ds_shape)
 
 
@@ -137,8 +136,6 @@ class NoGatherHandle:
         if hasattr(param.ds_tensor, "ds_quant_scale"):
             param.data = Init.quantizer_module.dequantize(param.ds_tensor.data, param.ds_tensor.ds_quant_scale).to(
                 device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
-            if _uses_geminifs_swapper(param):
-                get_accelerator().synchronize()
         else:
             param.data = _materialize_no_gather_param(param)
         self.__param = param
@@ -161,8 +158,6 @@ class NoGatherCoalescedHandle:
             if hasattr(param.ds_tensor, "ds_quant_scale"):
                 param.data = Init.quantizer_module.dequantize(param.ds_tensor.data, param.ds_tensor.ds_quant_scale).to(
                     device=get_accelerator().current_device_name(), non_blocking=True).view(param.ds_shape)
-                if _uses_geminifs_swapper(param):
-                    get_accelerator().synchronize()
             else:
                 param.data = _materialize_no_gather_param(param)
 
@@ -1665,7 +1660,11 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         if len(swap_in_list) > 0:
             swap_in_list[0].nvme_swapper.swap_in(swap_in_list, async_op=False)
         elif len(swap_in_flight) > 0:
-            swap_in_flight[0].nvme_swapper.synchronize_reads()
+            swapper = swap_in_flight[0].nvme_swapper
+            if swapper.use_geminifs and swapper.inflight_param_events:
+                swapper.synchronize_param_reads(swap_in_flight)
+            else:
+                swapper.synchronize_reads()
 
     @instrument_w_nvtx
     def _all_gather(self, param_list, async_op=False, hierarchy=None):
@@ -1936,7 +1935,10 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             force=False)
 
         if not get_accelerator().resolves_data_dependency():
-            get_accelerator().synchronize()
+            if hasattr(param, 'nvme_swapper') and param.nvme_swapper is not None and param.nvme_swapper.use_geminifs:
+                pass
+            else:
+                get_accelerator().synchronize()
 
         print_rank_0(
             f"{'--'* hierarchy}----allgather param with {debug_param2name_id_shape_status(param)} partition size={partition_size}"
