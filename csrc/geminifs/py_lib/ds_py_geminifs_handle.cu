@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <utility>
 
 #include "ds_py_geminifs_handle.cuh"
 #include "gpu_file_manager.cuh"
@@ -38,8 +40,12 @@ void deepspeed_geminifs_handle_t::_init_geminifs_controller(const std::string &c
         std::lock_guard<std::mutex> lock(geminifs_mutex_);
         std::filesystem::path config_file_path(config_path);
         auto file_size = {1ul, 1ul, static_cast<size_t>(file_size_)};
-        // the config determines devices to use
-        geminifs_instance_ = std::make_shared<GeminiFS>(config_file_path, nr_files_, file_size, true);
+        // Reopen the existing swap pool without requesting a storage reset.
+        auto instance = std::make_shared<GeminiFS>(config_file_path, nr_files_, file_size, false);
+        if (!instance->is_initialized()) {
+            throw std::runtime_error("GeminiFS initialization failed for " + config_path);
+        }
+        geminifs_instance_ = std::move(instance);
         geminifs_initialized_ = true;
         std::cout << "Initialized GeminiFS controller with config: " << config_file_path << std::endl;
     } else {
@@ -123,8 +129,7 @@ bool deepspeed_geminifs_handle_t::write(const torch::Tensor& buffer,
                                        const int64_t file_offset, 
                                        const int64_t stream_id) {
     if (!geminifs_initialized_) {
-        std::cerr << "GeminiFS controller is not initialized." << std::endl;
-        exit(EXIT_FAILURE);
+        throw std::runtime_error("GeminiFS controller is not initialized.");
     }
     const auto device_id = buffer.get_device();
     if (device_id < 0) {
@@ -143,11 +148,16 @@ bool deepspeed_geminifs_handle_t::write(const torch::Tensor& buffer,
 }
 
 std::tuple<bool, GPUFileId> deepspeed_geminifs_handle_t::get_geminifs_gpu_file(const int device_id) {
-    GPUFileId gpu_file_id;
+    if (!geminifs_initialized_) {
+        throw std::runtime_error("GeminiFS controller is not initialized.");
+    }
+    GPUFileId gpu_file_id{};
     bool success = geminifs_instance_->geminifs_gpu_open_file(device_id, gpu_file_id);
     return std::make_tuple(success, gpu_file_id);
 }
 
 void deepspeed_geminifs_handle_t::put_geminifs_gpu_file(const int device_id, const GPUFileId gpu_file_id) {
-    geminifs_instance_->geminifs_gpu_close_file(device_id, gpu_file_id);
+    if (!geminifs_initialized_ || !geminifs_instance_->geminifs_gpu_close_file(device_id, gpu_file_id)) {
+        throw std::runtime_error("Failed to release GeminiFS GPU file " + std::to_string(gpu_file_id));
+    }
 }

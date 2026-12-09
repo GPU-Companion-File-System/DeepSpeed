@@ -227,6 +227,10 @@ class DeepSpeedZeRoOffload(object):
 
     def destroy(self):
         self._remove_module_hooks()
+        swappers = {getattr(param, "nvme_swapper", None) for param in self.module.parameters()}
+        for swapper in swappers:
+            if swapper is not None and getattr(swapper, "use_geminifs", False):
+                swapper.shutdown()
 
     def _remove_module_hooks(self):
         num_forward_hooks = len(self.forward_hooks)

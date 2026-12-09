@@ -1645,26 +1645,26 @@ class Init(InsertPostInitMethodToModuleSubClasses):
         return param.ds_tensor.ds_numel
 
     def _ensure_availability_of_partitioned_params(self, params):
-        swap_in_list = []
-        swap_in_flight = []
+        swap_in = defaultdict(list)
+        inflight = defaultdict(list)
         for param in params:
-            # logger.error(f"param {param.ds_id} status is {param.ds_tensor.status} final_location is {param.ds_tensor.final_location} ds_status is {param.ds_status}")
-            if param.ds_tensor.status == PartitionedParamStatus.AVAILABLE:
-                logger.debug(f"param {param.ds_id} status is AVAILABLE tensor is located in {param.ds_tensor.device}, tensor size: {param.ds_tensor.nbytes}")
-            if param.ds_tensor.status == PartitionedParamStatus.NOT_AVAILABLE:
-                assert param.ds_tensor.final_location == OffloadDeviceEnum.nvme and param.ds_status == ZeroParamStatus.NOT_AVAILABLE
-                swap_in_list.append(param)
-            if param.ds_tensor.status == PartitionedParamStatus.INFLIGHT:
-                assert param.ds_tensor.final_location == OffloadDeviceEnum.nvme and param.ds_status == ZeroParamStatus.NOT_AVAILABLE
-                swap_in_flight.append(param)
-        if len(swap_in_list) > 0:
-            swap_in_list[0].nvme_swapper.swap_in(swap_in_list, async_op=False)
-        elif len(swap_in_flight) > 0:
-            swapper = swap_in_flight[0].nvme_swapper
-            if swapper.use_geminifs and swapper.inflight_param_events:
-                swapper.synchronize_param_reads(swap_in_flight)
+            status = param.ds_tensor.status
+            if status == PartitionedParamStatus.AVAILABLE:
+                continue
+            assert param.ds_tensor.final_location == OffloadDeviceEnum.nvme
+            assert param.ds_status == ZeroParamStatus.NOT_AVAILABLE
+            if status == PartitionedParamStatus.NOT_AVAILABLE:
+                swap_in[param.nvme_swapper].append(param)
             else:
+                inflight[param.nvme_swapper].append(param)
+
+        for swapper, pending_params in inflight.items():
+            if swapper.use_geminifs:
+                swapper.synchronize_param_reads(pending_params)
+            elif swapper not in swap_in:
                 swapper.synchronize_reads()
+        for swapper, missing_params in swap_in.items():
+            swapper.swap_in(missing_params, async_op=False)
 
     @instrument_w_nvtx
     def _all_gather(self, param_list, async_op=False, hierarchy=None):

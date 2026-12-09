@@ -346,6 +346,11 @@ class PartitionedParameterCoordinator:
 
                     self.__inflight_param_registry.pop(param).wait(handle_dependency=not fast_fetch)
 
+                    if param.ds_persist and _uses_geminifs_swapper(param) and param.ds_tensor.final_location == OffloadDeviceEnum.nvme:
+                        # The gather can still be reading the registered slice after Work.wait().
+                        self.__allgather_stream.synchronize()
+                        param.nvme_swapper.remove_partition_and_release_buffers([param])
+
                     if not get_accelerator().handles_memory_backpressure() and not fast_fetch:
                         event = get_accelerator().Event()
                         event.record()
@@ -530,7 +535,8 @@ class PartitionedParameterCoordinator:
 
             # Release swap buffers for persisted params on nvme since they will never be partitioned or evicted from GPU
             swap_persisted_params = [
-                p for p in partitioned_params if p.ds_persist and p.ds_tensor.final_location == OffloadDeviceEnum.nvme
+                p for p in partitioned_params
+                if p.ds_persist and p.ds_tensor.final_location == OffloadDeviceEnum.nvme and not _uses_geminifs_swapper(p)
             ]
             if swap_persisted_params:
                 swap_persisted_params[0].nvme_swapper.remove_partition_and_release_buffers(swap_persisted_params)
@@ -596,15 +602,17 @@ class PartitionedParameterCoordinator:
 
         numel_considered = 0
         swap_in_params = []
+        seen_params = set()
         for param_in_trace in self.__param_queue:
             param = param_in_trace.param
-            if param.nvme_swapper is None:
+            if param.nvme_swapper is None or param in seen_params:
                 continue
             if (numel_considered > 2 * numel_in_flight
                     or len(swap_in_params) >= param.nvme_swapper.available_swap_in_buffers()):
                 break
             if param.ds_tensor.status == PartitionedParamStatus.NOT_AVAILABLE:
                 swap_in_params.append(param)
+                seen_params.add(param)
             numel_considered += param.ds_numel
 
         if swap_in_params:
