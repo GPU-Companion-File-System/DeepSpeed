@@ -56,8 +56,9 @@ def get_allgather_dtype(param, param_ds_tensor):
 
 
 def _uses_geminifs_swapper(param: Parameter) -> bool:
+    """True for GPU-direct NVMe backends (GeminiFS or Tutti)."""
     swapper = getattr(param, "nvme_swapper", None)
-    return bool(swapper is not None and getattr(swapper, "use_geminifs", False))
+    return bool(swapper is not None and getattr(swapper, "use_gpu_direct_io", False))
 
 
 def _geminifs_zero3_block_debug_enabled() -> bool:
@@ -1659,7 +1660,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
                 inflight[param.nvme_swapper].append(param)
 
         for swapper, pending_params in inflight.items():
-            if swapper.use_geminifs:
+            if getattr(swapper, "use_gpu_direct_io", False):
                 swapper.synchronize_param_reads(pending_params)
             elif swapper not in swap_in:
                 swapper.synchronize_reads()
@@ -1935,7 +1936,7 @@ class Init(InsertPostInitMethodToModuleSubClasses):
             force=False)
 
         if not get_accelerator().resolves_data_dependency():
-            if hasattr(param, 'nvme_swapper') and param.nvme_swapper is not None and param.nvme_swapper.use_geminifs:
+            if hasattr(param, 'nvme_swapper') and param.nvme_swapper is not None and param.nvme_swapper.use_gpu_direct_io:
                 pass
             else:
                 get_accelerator().synchronize()

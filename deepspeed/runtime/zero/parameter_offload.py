@@ -229,7 +229,7 @@ class DeepSpeedZeRoOffload(object):
         self._remove_module_hooks()
         swappers = {getattr(param, "nvme_swapper", None) for param in self.module.parameters()}
         for swapper in swappers:
-            if swapper is not None and getattr(swapper, "use_geminifs", False):
+            if swapper is not None and getattr(swapper, "use_gpu_direct_io", False):
                 swapper.shutdown()
 
     def _remove_module_hooks(self):

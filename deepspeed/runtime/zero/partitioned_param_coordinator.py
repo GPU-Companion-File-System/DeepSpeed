@@ -31,8 +31,11 @@ def _geminifs_nvme_prefetch_disabled() -> bool:
 
 
 def _uses_geminifs_swapper(param: Parameter) -> bool:
+    """True when the param is swapped through a GPU-direct NVMe backend
+    (GeminiFS or Tutti): swap buffers live on CUDA and must not be released
+    until the gather has finished reading them."""
     swapper = getattr(param, "nvme_swapper", None)
-    return bool(swapper is not None and getattr(swapper, "use_geminifs", False))
+    return bool(swapper is not None and getattr(swapper, "use_gpu_direct_io", False))
 
 
 def debug_rank0(message: str) -> None:

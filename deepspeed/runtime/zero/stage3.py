@@ -884,7 +884,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                 print_rank_0(
                     f"Swapping in {param.ds_id} with elements {param.ds_numel} and partition {param.partition_numel()}",
                     debug=False)
-                if param.nvme_swapper.use_geminifs:
+                if param.nvme_swapper.use_gpu_direct_io:
                     param.nvme_swapper.swap_into_buffer(param, dest)
                 else:
                     param.nvme_swapper.swap_in([param], async_op=False)
@@ -966,7 +966,7 @@ class DeepSpeedZeroOptimizer_Stage3(ZeROOptimizer):
                     swap_from_nvme_memory_usage += (fp32_element_size * num_elements)
                     # The optimizer fast path expects filesystem paths and host buffers.
                     if self.offload_optimizer_fast_init and not any(
-                            param.nvme_swapper.use_geminifs for param in self.fp16_groups[i]):
+                            param.nvme_swapper.use_gpu_direct_io for param in self.fp16_groups[i]):
                         sub_group_partitions = self._get_sub_group_partitions(i)
                         nvme_fp16_partitions_info.append(sub_group_partitions)
                         nvme_fp16_num_elems.append(num_elements)

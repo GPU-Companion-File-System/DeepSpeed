@@ -17,6 +17,7 @@ from deepspeed.ops.op_builder import AsyncIOBuilder
 from deepspeed.ops.op_builder import GDSBuilder
 from deepspeed.ops.op_builder import GeminiFSBuilder
 from .constants import *
+from .tutti_backend import TuttiHandle, tutti_enabled, TUTTI_FILE_BYTES, TUTTI_PAGE_BYTES
 from .utils import swap_in_tensors, swap_out_tensors, MIN_AIO_BYTES, AIO_ALIGNED_BYTES, print_object, SwapBufferPool, SwapSliceBufferManager
 
 from deepspeed.utils.logging import logger
@@ -406,10 +407,17 @@ class AsyncPartitionedParameterSwapper(object):
         self.use_gds = self.aio_config[AIO_USE_GDS]
 
         self.use_geminifs = geminifs_enabled()
+        self.use_tutti = (not self.use_geminifs) and tutti_enabled()
+        if self.use_geminifs and self.use_tutti:
+            raise ValueError("DS_USE_GEMINIFS and DS_USE_TUTTI are mutually exclusive")
+        # Both GPU-direct backends share one swapper code path: swap buffers live
+        # on CUDA, swap "paths" are backend-native handles and I/O is submitted
+        # against a caller-provided CUDA stream.
+        self.use_gpu_direct_io = self.use_geminifs or self.use_tutti
         self.pin_geminifs_slices = self.use_geminifs and geminifs_pin_swap_slices_enabled()
-        if not self.use_geminifs:
+        if not self.use_gpu_direct_io:
             shutil.rmtree(self.swap_folder, ignore_errors=True)
-            os.makedirs(self.swap_folder, exist_ok=True)
+        os.makedirs(self.swap_folder, exist_ok=True)
         self.buffer_manager = None
 
         if self.use_geminifs:
@@ -423,6 +431,12 @@ class AsyncPartitionedParameterSwapper(object):
             self.geminifs_streams = {"read": None, "write": None}
             self.geminifs_id_to_fd = {}
             self.geminifs_first_id_to_fds = {}
+        elif self.use_tutti:
+            logger.info("Using Tutti for ZeRO-3 parameter offload (swap folder %s)", self.swap_folder)
+            self.aio_handle = TuttiHandle
+            self.geminifs_streams = {"read": None, "write": None}
+            self.geminifs_id_to_fd = {}
+            self.geminifs_first_id_to_fds = {}
         elif self.use_gds:
             self.aio_handle = GDSBuilder().load(verbose=False).gds_handle
         else:
@@ -430,11 +444,13 @@ class AsyncPartitionedParameterSwapper(object):
 
         # Read/Write alignment for each thread during Intra-request parallelism
         self.min_aio_bytes = max(MIN_AIO_BYTES, self.aio_config[AIO_BLOCK_SIZE])
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
+            self.swap_file_bytes = GEMINIFS_FILE_BYTES if self.use_geminifs else TUTTI_FILE_BYTES
             self.aligned_bytes = max(GEMINIFS_GPU_PAGE_BYTES, self.aio_config[AIO_BLOCK_SIZE])
-            if GEMINIFS_FILE_BYTES % self.aligned_bytes:
-                raise ValueError("GeminiFS I/O alignment must divide the swap file size")
+            if self.swap_file_bytes % self.aligned_bytes:
+                raise ValueError("GPU-direct I/O alignment must divide the swap file size")
         else:
+            self.swap_file_bytes = None
             self.aligned_bytes = AIO_ALIGNED_BYTES * self.aio_config[AIO_INTRA_OP_PARALLELISM]
         self.numel_alignment = self.aligned_bytes // self.swap_element_size
 
@@ -442,7 +458,7 @@ class AsyncPartitionedParameterSwapper(object):
         self.aligned_elements_per_buffer = self._io_aligned_numel(self.elements_per_buffer)
         self.param_buffer_count = self.swap_config.buffer_count
 
-        self.available_buffer_ids = [i for i in range(self.param_buffer_count)] if not self.use_geminifs else []
+        self.available_buffer_ids = [i for i in range(self.param_buffer_count)] if not self.use_gpu_direct_io else []
         self.reserved_buffer_ids = []
 
         if self.use_geminifs:
@@ -450,6 +466,13 @@ class AsyncPartitionedParameterSwapper(object):
                                                    file_size=GEMINIFS_FILE_BYTES,
                                                    block_size=self.aligned_bytes,
                                                    nr_files=1024)
+            self.aio_write_handle = self.aio_read_handle
+        elif self.use_tutti:
+            device_id = torch.cuda.current_device() if torch.cuda.is_available() else 0
+            self.aio_read_handle = self.aio_handle(file_size=TUTTI_FILE_BYTES,
+                                                   block_size=self.aligned_bytes,
+                                                   swap_dir=self.swap_folder,
+                                                   device_id=device_id)
             self.aio_write_handle = self.aio_read_handle
         else:
             self.aio_read_handle = self.aio_handle(block_size=self.aio_config[AIO_BLOCK_SIZE],
@@ -464,15 +487,15 @@ class AsyncPartitionedParameterSwapper(object):
                                                     overlap_events=self.aio_config[AIO_OVERLAP_EVENTS],
                                                     intra_op_parallelism=self.aio_config[AIO_INTRA_OP_PARALLELISM])
 
-        buffer_device = get_accelerator().device_name() if (self.use_gds or self.use_geminifs) else "cpu"
+        buffer_device = get_accelerator().device_name() if (self.use_gds or self.use_gpu_direct_io) else "cpu"
         buffer_numel = self.aligned_elements_per_buffer * self.param_buffer_count
-        self.buffers = self._allocate_geminifs_buffer(buffer_numel, buffer_device) if self.use_geminifs else torch.empty(
+        self.buffers = self._allocate_geminifs_buffer(buffer_numel, buffer_device) if self.use_gpu_direct_io else torch.empty(
             buffer_numel, dtype=self.dtype, device=buffer_device)
 
-        if self.use_gds or self.use_geminifs:
+        if self.use_gds or self.use_gpu_direct_io:
             if not self.pin_geminifs_slices and not self.aio_read_handle.pin_device_tensor(self.buffers):
                 raise RuntimeError("Failed to register the device swap buffer")
-            if self.use_geminifs:
+            if self.use_gpu_direct_io:
                 self.buffer_manager = SwapSliceBufferManager(self.buffers, aligned_size=self.aligned_bytes)
         else:
             self.buffers = get_accelerator().pin_memory(self.buffers, align_bytes=0)
@@ -488,12 +511,14 @@ class AsyncPartitionedParameterSwapper(object):
         return storage.narrow(0, offset, numel)
 
     def shutdown(self):
-        """Release GeminiFS resources after all queued CUDA work has finished."""
-        if not self.use_geminifs or self._geminifs_closed:
+        """Release GPU-direct backend resources after queued CUDA work finished."""
+        if not self.use_gpu_direct_io or self._geminifs_closed:
             return
 
         # Drain direct I/O and consumers before unregistering device memory.
         torch.cuda.synchronize(self.buffers.device)
+        if self.use_tutti:
+            self.aio_read_handle.synchronize()
 
         for device_id, first_file_id in self.geminifs_id_to_fd.values():
             for file_id in self.geminifs_first_id_to_fds[first_file_id]:
@@ -542,7 +567,7 @@ class AsyncPartitionedParameterSwapper(object):
         return self._get_paths([param], must_exist=must_exist)[0]
 
     def _get_paths(self, params, must_exist=False):
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             return self._get_geminifs_swap_paths(params, must_exist=must_exist)
         return self._get_swap_paths(params, must_exist=must_exist)
 
@@ -632,8 +657,10 @@ class AsyncPartitionedParameterSwapper(object):
     def synchronize_writes(self):
         if self.pending_writes == 0:
             return
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             self.geminifs_streams["write"].synchronize()
+            if self.use_tutti:
+                self.aio_read_handle.synchronize()
             synchronize_geminifs_device(self._get_swap_buffers(self.swap_out_params))
         else:
             assert self.pending_writes == self.aio_write_handle.wait()
@@ -656,6 +683,9 @@ class AsyncPartitionedParameterSwapper(object):
         # Publish AVAILABLE only after the read, since later consumers may use another stream.
         for event in {self.inflight_param_events[param_id] for param_id in target_ids}:
             event.synchronize()
+        if self.use_tutti:
+            # Tutti completion is polled, not implied by the CUDA event alone.
+            self.aio_read_handle.synchronize()
 
         completed_params = []
         completed_buffers = []
@@ -703,8 +733,10 @@ class AsyncPartitionedParameterSwapper(object):
         if self.pending_reads == 0:
             return
 
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             self.geminifs_streams["read"].synchronize()
+            if self.use_tutti:
+                self.aio_read_handle.synchronize()
             synchronize_geminifs_device(self.inflight_swap_in_buffers)
         else:
             assert self.pending_reads == self.aio_read_handle.wait()
@@ -737,7 +769,7 @@ class AsyncPartitionedParameterSwapper(object):
         for param in params:
             param_id = param.ds_id
 
-            if self.use_geminifs and param.ds_tensor.status == PartitionedParamStatus.INFLIGHT:
+            if self.use_gpu_direct_io and param.ds_tensor.status == PartitionedParamStatus.INFLIGHT:
                 raise RuntimeError(f"Cannot release a buffer while param {param_id} is being read")
             if param_id in self.param_id_to_buffer_id:
 
@@ -750,7 +782,7 @@ class AsyncPartitionedParameterSwapper(object):
                         raise RuntimeError(f"GeminiFS failed to unregister swap buffer for param {param_id}")
                 if self.buffer_manager is not None and buffer_id >= 0:
                     self.buffer_manager.put(buffer_id)
-                elif not self.use_geminifs:
+                elif not self.use_gpu_direct_io:
                     self.available_buffer_ids.append(buffer_id)
                 del self.param_id_to_buffer_id[param_id]
                 del self.param_id_to_swap_buffer[param_id]
@@ -771,12 +803,12 @@ class AsyncPartitionedParameterSwapper(object):
         swap_out_params = self._get_swap_buffers(params)
         self._track_numel(params)
         compute_tensors = [tensor.narrow(0, 0, self.param_id_to_numel[param.ds_id]) for param, tensor in zip(params, swap_out_params)]
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             fence_geminifs_tensor_visibility(compute_tensors, tag="swap_out_visibility_fence")
         for param, tensor in zip(params, swap_out_params):
             log_geminifs_tensor_stats("before_swap_out", param, tensor.narrow(0, 0, self.param_id_to_numel[param.ds_id]))
 
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             submit_geminifs_io(self, swap_out_params, swap_out_paths, read=False)
             verify_geminifs_swap_out_tensors(self, params, swap_out_params, swap_out_paths)
         else:
@@ -800,7 +832,7 @@ class AsyncPartitionedParameterSwapper(object):
         self.inflight_swap_in_buffers.extend(swap_in_buffers)
         self.inflight_numel += inflight_numel
 
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             read_stream = self.geminifs_streams.get("read", None)
             if read_stream is not None:
                 event = torch.cuda.Event()
@@ -817,18 +849,18 @@ class AsyncPartitionedParameterSwapper(object):
         """Assign swap buffers and fetch parameter partitions from NVMe."""
         if not params:
             return
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             self.synchronize_writes()
         assert all(param.ds_tensor.status == PartitionedParamStatus.NOT_AVAILABLE for param in params), \
             "Some params are already available or in flight"
-        swap_in_paths = self._get_paths(params, must_exist=self.use_geminifs)
+        swap_in_paths = self._get_paths(params, must_exist=self.use_gpu_direct_io)
 
         owns_buffers = swap_in_buffers is None
         if owns_buffers:
             _, swap_in_buffers = self._allocate_and_return_buffers_for_swap_in(params)
         inflight_numel = sum(self.param_id_to_numel[param.ds_id] for param in params)
 
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             try:
                 submit_geminifs_io(self, swap_in_buffers, swap_in_paths, read=True)
             except Exception:
@@ -844,12 +876,12 @@ class AsyncPartitionedParameterSwapper(object):
 
     def swap_into_buffer(self, param, dest_buffer):
         """Synchronously load a partition into a caller-owned buffer."""
-        direct_read = (not self.use_geminifs and get_accelerator().is_pinned(dest_buffer)
+        direct_read = (not self.use_gpu_direct_io and get_accelerator().is_pinned(dest_buffer)
                        and self._is_io_aligned(dest_buffer.numel()))
         self.swap_in([param], async_op=False, swap_in_buffers=[dest_buffer] if direct_read else None)
         if not direct_read:
             dest_buffer.data.copy_(param.ds_tensor.data)
-            if self.use_geminifs and dest_buffer.is_cuda:
+            if self.use_gpu_direct_io and dest_buffer.is_cuda:
                 torch.cuda.current_stream(dest_buffer.device).synchronize()
             self.remove_partition_and_release_buffers([param])
 
@@ -933,15 +965,15 @@ class AsyncPartitionedParameterSwapper(object):
     def reserve_partitioned_swap_space(self, partition_num_elems):
         # TODO: need to add multi-GPU support
         # logger.debug("!!!!!!!!!!!!!! Look at me, i'm callllllllled !!!!!!!!!!!!!!!!!!!!!!!")
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             logger.debug(f"Before reserve_partitioned_swap_space, current wrapper buffer size is {len(self.available_buffer_ids)}")
         aligned_numel = sum([self._io_aligned_numel(numel) for numel in partition_num_elems])
         # logger.debug(f"Debug set: cuda device is set to true")
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             # TODO: try to use buffer_manager to allocate partitioned swap buffer
             self.partitioned_swap_buffer = self._allocate_geminifs_buffer(aligned_numel, self.buffers.device).zero_()
             if not self.aio_read_handle.pin_device_tensor(self.partitioned_swap_buffer):
-                raise RuntimeError("GeminiFS failed to register the partitioned swap buffer")
+                raise RuntimeError("GPU-direct backend failed to register the partitioned swap buffer")
 
         else:
             self.partitioned_swap_buffer = get_accelerator().pin_memory(torch.zeros(aligned_numel,
@@ -949,11 +981,11 @@ class AsyncPartitionedParameterSwapper(object):
                                                                                     dtype=self.dtype),
                                                                         align_bytes=0)
 
-        self.partitioned_swap_pool = SwapBufferPool([self.partitioned_swap_buffer], use_geminifs=self.use_geminifs)
+        self.partitioned_swap_pool = SwapBufferPool([self.partitioned_swap_buffer], use_geminifs=self.use_gpu_direct_io)
         # logger.error(f"Debug set: use_geminifs is set to True")
         # self.partitioned_swap_pool = SwapBufferPool([self.partitioned_swap_buffer], use_geminifs=True)
 
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             logger.debug(f"After reserve_partitioned_swap_space, current wrapper buffer size is {len(self.available_buffer_ids)}")
 
     def swap_out_partitioned_params(self, dst_fp16_params, src_fp32_params):
@@ -970,23 +1002,25 @@ class AsyncPartitionedParameterSwapper(object):
         self.partitioned_swap_pool.reset()
         for i, fp32_tensor in enumerate(src_fp32_params):
             logger.debug(f"Debug: insert tensor {i} into partitioned swap pool, tensor is located in {fp32_tensor.device}")
-            if self.use_geminifs:
+            if self.use_gpu_direct_io:
                 fence_geminifs_tensor_visibility([fp32_tensor], tag="partitioned_src_fp32_fence")
             log_geminifs_tensor_stats("before_partitioned_swap_out_src_fp32", dst_fp16_params[i], fp32_tensor)
             swap_tensor, _ = self.partitioned_swap_pool.insert_tensor(fp32_tensor, fp16_swap_paths[i],
                                                                       self._io_aligned_numel(fp32_tensor.numel()))
             assert swap_tensor is not None
-            if self.use_geminifs:
+            if self.use_gpu_direct_io:
                 fence_geminifs_tensor_visibility([swap_tensor.narrow(0, 0, fp32_tensor.numel())],
                                                  tag="partitioned_bf16_fence")
             log_geminifs_tensor_stats("before_partitioned_swap_out_bf16", dst_fp16_params[i], swap_tensor.narrow(0, 0, fp32_tensor.numel()))
 
-        if self.use_geminifs:
+        if self.use_gpu_direct_io:
             swap_tensors = self.partitioned_swap_pool.get_swap_tensors()
             swap_paths = self.partitioned_swap_pool.get_swap_paths()
             fence_geminifs_tensor_visibility(swap_tensors, tag="partitioned_swap_tensors_fence")
             submit_geminifs_io(self, swap_tensors, swap_paths, read=False)
             self.geminifs_streams["write"].synchronize()
+            if self.use_tutti:
+                self.aio_read_handle.synchronize()
             synchronize_geminifs_device(swap_tensors)
 
         else:
